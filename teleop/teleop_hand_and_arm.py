@@ -1,5 +1,6 @@
 import time
 import argparse
+import numpy as np
 from multiprocessing import Value, Array, Lock
 import threading
 import logging_mp
@@ -51,7 +52,11 @@ RECORD_TOGGLE  = False  # Toggle recording state
 def on_press(key):
     global STOP, START, RECORD_TOGGLE
     if key == 'r':
-        START = True
+        # first press starts tracking; later presses toggle pause/resume. While paused the arms
+        # ramp back to the pre-start pose and the hands open, and keep being held there.
+        START = not START
+        if READY:
+            logger_mp.info("▶️  [r] resume tracking" if START else "⏸️  [r] PAUSE: arms return to start pose, hands open. Press [r] to resume.")
     elif key == 'q':
         START = False
         STOP = True
@@ -148,6 +153,7 @@ if __name__ == '__main__':
             logger_mp.info(f"Enter debug mode: {'Success' if status == 0 else 'Failed'}")
 
         xr_motion_data_ready = Value('b', False, lock=True)        # [input] whether XR hand/controller motion data has arrived
+        hand_pause = Value('b', False, lock=True)                  # [input] True while tracking is paused ([r]); inspire_dfx hands open
 
         if args.ee == "dex1_internal":
             if args.arm != "G1_29":
@@ -213,7 +219,7 @@ if __name__ == '__main__':
             dual_hand_data_lock = Lock()
             dual_hand_state_array = Array('d', 12, lock = False)   # [output] current left, right hand state(12) data.
             dual_hand_action_array = Array('d', 12, lock = False)  # [output] current left, right hand action(12) data.
-            hand_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready)
+            hand_ctrl = Inspire_Controller_DFX(left_hand_pos_array, right_hand_pos_array, dual_hand_data_lock, dual_hand_state_array, dual_hand_action_array, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready, pause_in=hand_pause)
         elif args.ee == "inspire_ftp":
             from teleop.robot_control.robot_hand_inspire import Inspire_Controller_FTP
             left_hand_pos_array = Array('d', 75, lock = True)      # [input]
@@ -262,7 +268,7 @@ if __name__ == '__main__':
                                      rerun_log = not args.headless)
 
         logger_mp.info("----------------------------------------------------------------")
-        logger_mp.info("🟢  Press [r] to start syncing the robot with your movements.")
+        logger_mp.info("🟢  Press [r] to start syncing the robot with your movements; [r] again pauses/resumes.")
         if args.record:
             logger_mp.info("🟡  Press [s] to START or SAVE recording (toggle cycle).")
         else:
@@ -283,6 +289,13 @@ if __name__ == '__main__':
         left_wrist_img = None
         right_wrist_img = None
 
+        # pause ([r] while tracking): ramp arms back to the pose they were commanded before [r]
+        # (the arm controller's initial target), with feed-forward torque faded out along the way.
+        PAUSE_SPEED = 1.0                          # rad/s, max per joint during the ramp home
+        home_q = None                              # = zeros, the arm controllers' initial target
+        paused = False
+        last_q = last_tauff = None
+
         # main loop. robot start to follow VR user's motion
         while not STOP:
             start_time = time.time()
@@ -298,6 +311,24 @@ if __name__ == '__main__':
             if camera_config['right_wrist_camera']['enable_zmq']:
                 if args.record:
                     right_wrist_img = img_client.get_right_wrist_frame()
+
+            # pause / resume edge
+            if not STOP and paused != (not START):   # ([q] also clears START; not a pause)
+                paused = not START
+                with hand_pause.get_lock():
+                    hand_pause.value = paused
+                if paused:
+                    if args.record and RECORD_RUNNING:
+                        logger_mp.warning("⏸️  Paused while recording: saving the episode first.")
+                        RECORD_TOGGLE = True   # handled just below, same as pressing [s]
+                    if last_q is None:
+                        last_q = arm_ctrl.get_current_dual_arm_q()
+                        last_tauff = np.zeros_like(last_q)
+                    if home_q is None or len(home_q) != len(last_q):
+                        home_q = np.zeros_like(last_q)
+                    pause_start_q, pause_start_tauff = last_q.copy(), last_tauff.copy()
+                    pause_dist = max(np.max(np.abs(pause_start_q - home_q)), 1e-6)
+                    pause_q = pause_start_q.copy()
 
             # record mode
             if args.record and RECORD_TOGGLE:
@@ -362,12 +393,20 @@ if __name__ == '__main__':
             current_lr_arm_q  = arm_ctrl.get_current_dual_arm_q()
             current_lr_arm_dq = arm_ctrl.get_current_dual_arm_dq()
 
-            # solve ik using motor data and wrist pose, then use ik results to control arms.
-            time_ik_start = time.time()
-            sol_q, sol_tauff  = arm_ik.solve_ik(tele_data.left_wrist_pose, tele_data.right_wrist_pose, current_lr_arm_q, current_lr_arm_dq)
-            time_ik_end = time.time()
-            logger_mp.debug(f"ik:\t{round(time_ik_end - time_ik_start, 6)}")
+            if paused:
+                # step toward home at PAUSE_SPEED, fade feed-forward torque with remaining distance
+                step = PAUSE_SPEED / args.frequency
+                pause_q = pause_q + np.clip(home_q - pause_q, -step, step)
+                sol_q = pause_q
+                sol_tauff = pause_start_tauff * (np.max(np.abs(pause_q - home_q)) / pause_dist)
+            else:
+                # solve ik using motor data and wrist pose, then use ik results to control arms.
+                time_ik_start = time.time()
+                sol_q, sol_tauff  = arm_ik.solve_ik(tele_data.left_wrist_pose, tele_data.right_wrist_pose, current_lr_arm_q, current_lr_arm_dq)
+                time_ik_end = time.time()
+                logger_mp.debug(f"ik:\t{round(time_ik_end - time_ik_start, 6)}")
             arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
+            last_q, last_tauff = np.asarray(sol_q), np.asarray(sol_tauff)
 
             # record data
             if args.record:
