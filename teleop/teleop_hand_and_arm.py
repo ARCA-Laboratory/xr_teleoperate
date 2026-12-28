@@ -98,6 +98,13 @@ if __name__ == '__main__':
     parser.add_argument('--task-goal', type = str, default = 'pick up cube.', help = 'task goal for recording at json file')
     parser.add_argument('--task-desc', type = str, default = 'task description', help = 'task description for recording at json file')
     parser.add_argument('--task-steps', type = str, default = 'step1: do this; step2: do that;', help = 'task steps for recording at json file')
+    parser.add_argument('--record-hand-sensing', action = 'store_true',
+                        help = 'with --record and --ee inspire_dfx: also run the Inspire sensing logger (raw force/current/'
+                               'error/status/temperature, timestamped) for the whole session; writes hand_sensing_<time>.csv '
+                               'into --task-dir. Needs h1_inspire_service started with --sense. Off by default.')
+    parser.add_argument('--hand-sensing-logger', type = str,
+                        default = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'scripts', 'inspire_sense_logger.py')),
+                        help = 'path to inspire_sense_logger.py (default: the unitree_g1_teleop_ws copy)')
 
     args = parser.parse_args()
     logger_mp.debug(f"args: {args}")
@@ -266,6 +273,21 @@ if __name__ == '__main__':
                                      task_steps = args.task_steps,
                                      frequency = args.frequency, 
                                      rerun_log = not args.headless)
+
+        # optional: Inspire hand sensing logger, a separate process for the whole session (--record-hand-sensing)
+        sensing_proc = None
+        if args.record and args.record_hand_sensing:
+            if args.sim or args.ee != "inspire_dfx":
+                logger_mp.warning("--record-hand-sensing needs the real robot with --ee inspire_dfx; not starting the sensing logger.")
+            elif not os.path.isfile(args.hand_sensing_logger):
+                logger_mp.warning(f"--record-hand-sensing: logger not found at {args.hand_sensing_logger}; not starting it.")
+            else:
+                import subprocess
+                cmd = [sys.executable, args.hand_sensing_logger, "--out-dir", args.task_dir]
+                if args.network_interface:
+                    cmd += ["--network-interface", args.network_interface]
+                sensing_proc = subprocess.Popen(cmd)
+                logger_mp.info(f"🖐  Hand sensing logger started (pid {sensing_proc.pid}) -> {os.path.abspath(args.task_dir)}/hand_sensing_*.csv")
 
         logger_mp.info("----------------------------------------------------------------")
         logger_mp.info("🟢  Press [r] to start syncing the robot with your movements; [r] again pauses/resumes.")
@@ -570,6 +592,17 @@ if __name__ == '__main__':
         import traceback
         logger_mp.error(traceback.format_exc())
     finally:
+        try:
+            proc = globals().get("sensing_proc")
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()                     # logger closes its CSV and writes the meta JSON on SIGTERM
+                    proc.wait(timeout=5)
+                else:
+                    logger_mp.warning(f"Hand sensing logger had already stopped (exit code {proc.returncode}); check its output above.")
+        except Exception as e:
+            logger_mp.error(f"Failed to stop the hand sensing logger: {e}")
+
         try:
             arm_ctrl.ctrl_dual_arm_go_home()
         except Exception as e:
